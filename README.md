@@ -1,0 +1,98 @@
+# bd-job-scraper
+
+FastAPI service that exposes recent Bangladesh job listings from BDJobs as JSON so the Nest backend can import them as an external provider.
+
+The endpoint shape is based on the public BDJobs API flow documented by [`Aryan3212/bdjobs-scraper`](https://github.com/Aryan3212/bdjobs-scraper). That repository has no license file at the time this service was created, so this app does not vendor or copy its source.
+
+The service keeps a tiny file-backed cache in `db.json`. Every `/jobs` request returns the currently cached data immediately. After sending the response, it checks `next_fetch_time`; if a refresh is due, it fetches fresh BDJobs data in the background and replaces the cached jobs in `db.json`. If the cache is empty or broken, it serves `bd-jobs.json` as demo data.
+
+## Endpoints
+
+```text
+GET http://localhost:8010/health
+GET http://localhost:8010/jobs?limit=100&page=1&pages=2&rpp=50
+GET http://localhost:8010/docs
+```
+
+## Config
+
+There are no environment variables for the scraper. Edit `config.json`:
+
+```json
+{
+  "request_delay_seconds": 0.25,
+  "request_timeout_seconds": 20,
+  "refresh_interval_seconds": 21600,
+  "default_limit": 100,
+  "default_pages": 2,
+  "default_rpp": 50
+}
+```
+
+`db.json` stores:
+
+```json
+{
+  "last_fetch_time": null,
+  "next_fetch_time": null,
+  "jobs": [],
+  "total_records_found": 0,
+  "total_pages": null,
+  "source": "empty"
+}
+```
+
+## Dev
+
+```bash
+uv sync
+uv run python -m uvicorn bd_job_scraper.main:app --reload --host 0.0.0.0 --port 8010
+```
+
+Try it:
+
+```bash
+curl 'http://localhost:8010/health'
+curl 'http://localhost:8010/jobs?limit=20'
+```
+
+## Prod
+
+For the VPS, bind to localhost so only local services can access it:
+
+```bash
+uv sync --no-dev
+uv run python -m uvicorn bd_job_scraper.main:app --host 127.0.0.1 --port 8010
+```
+
+## Podman/Docker
+
+```bash
+podman build -t bd-job-scraper .
+podman run -d --name bd-job-scraper -p 127.0.0.1:8010:8010 bd-job-scraper
+```
+
+Stop it:
+
+```bash
+podman stop bd-job-scraper
+podman rm bd-job-scraper
+```
+
+## Backend Env
+
+Point the Nest backend at this local service:
+
+```bash
+BRAND=REEL_RECRUITS
+BDJOBS_SYNC_ENABLED=true
+BDJOBS_SCRAPER_BASE_URL=http://localhost:8010
+BDJOBS_SYNC_FETCH_LIMIT=100
+BDJOBS_SYNC_MAX_JOBS=500
+```
+
+The backend imports from:
+
+```text
+http://localhost:8010/jobs
+```

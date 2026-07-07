@@ -72,6 +72,12 @@ podman build -t bd-job-scraper .
 podman run -d --name bd-job-scraper -p 127.0.0.1:8010:8010 bd-job-scraper
 ```
 
+Replace, rebuild, and run detached:
+
+```bash
+./deploy.sh
+```
+
 Stop it:
 
 ```bash

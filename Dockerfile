@@ -8,10 +8,11 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-COPY pyproject.toml uv.lock* ./
+COPY pyproject.toml uv.lock* README.md ./
+COPY src ./src
 RUN uv sync --frozen --no-dev || uv sync --no-dev
 
-COPY src ./src
+COPY config.json db.json bd-jobs.json ./
 
 EXPOSE 8010
 

@@ -15,6 +15,7 @@ class Settings:
     default_limit: int
     default_pages: int
     default_rpp: int
+    fetch_on_start: bool = True
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -24,6 +25,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "default_limit": 20,
     "default_pages": 4,
     "default_rpp": 50,
+    "fetchOnStart": True,
 }
 
 
@@ -41,6 +43,10 @@ def _integer(value: Any, default: int, minimum: int) -> int:
     except (TypeError, ValueError):
         return default
     return parsed if parsed >= minimum else default
+
+
+def _boolean(value: Any, default: bool) -> bool:
+    return value if isinstance(value, bool) else default
 
 
 def load_config() -> dict[str, Any]:
@@ -75,4 +81,8 @@ def get_settings() -> Settings:
         default_limit=_integer(config.get("default_limit"), 100, 1),
         default_pages=_integer(config.get("default_pages"), 2, 1),
         default_rpp=min(_integer(config.get("default_rpp"), 50, 1), 50),
+        fetch_on_start=_boolean(
+            config.get("fetchOnStart"),
+            DEFAULT_CONFIG["fetchOnStart"],
+        ),
     )

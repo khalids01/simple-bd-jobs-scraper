@@ -25,9 +25,12 @@ There are no environment variables for the scraper. Edit `config.json`:
   "refresh_interval_seconds": 21600,
   "default_limit": 20,
   "default_pages": 4,
-  "default_rpp": 50
+  "default_rpp": 50,
+  "fetchOnStart": true
 }
 ```
+
+Set `fetchOnStart` to `true` to scrape and store verified BDJobs jobs when the service starts. Set it to `false` to fetch only when `/jobs` is requested and the cache is empty or due.
 
 `db.json` stores:
 

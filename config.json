@@ -4,5 +4,6 @@
   "refresh_interval_seconds": 21600,
   "default_limit": 20,
   "default_pages": 4,
-  "default_rpp": 50
+  "default_rpp": 50,
+  "fetchOnStart": true
 }

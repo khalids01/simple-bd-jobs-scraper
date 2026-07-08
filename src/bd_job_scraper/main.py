@@ -1,4 +1,5 @@
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
 
@@ -13,10 +14,36 @@ from .settings import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
+
+async def fetch_on_start(settings: Settings) -> None:
+    if not settings.fetch_on_start:
+        logger.info("fetchOnStart disabled; skipping startup BDJobs fetch")
+        return
+
+    logger.info("fetchOnStart enabled; fetching verified BDJobs jobs")
+    try:
+        await refresh_cache(
+            settings,
+            limit=settings.default_limit,
+            start_page=1,
+            pages=settings.default_pages,
+            rpp=settings.default_rpp,
+        )
+    except Exception:
+        logger.exception("fetchOnStart failed; scraper will retry on /jobs")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await fetch_on_start(get_settings())
+    yield
+
+
 app = FastAPI(
     title="BD Job Scraper",
     version="0.1.0",
     description="Internal API wrapper for importing Bangladesh jobs from BDJobs.",
+    lifespan=lifespan,
 )
 
 

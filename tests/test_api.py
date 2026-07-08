@@ -6,8 +6,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 
+from bd_job_scraper import settings as scraper_settings
 from bd_job_scraper import scraper
-from bd_job_scraper.main import app
+from bd_job_scraper.main import app, fetch_on_start
 
 
 def test_health_returns_ok():
@@ -17,6 +18,111 @@ def test_health_returns_ok():
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_fetch_on_start_config_parses_booleans(monkeypatch, tmp_path):
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps({"fetchOnStart": False}), encoding="utf-8")
+    monkeypatch.setattr(scraper_settings, "CONFIG_PATH", config_file)
+
+    assert scraper_settings.get_settings().fetch_on_start is False
+
+    config_file.write_text(json.dumps({"fetchOnStart": True}), encoding="utf-8")
+    assert scraper_settings.get_settings().fetch_on_start is True
+
+
+def test_fetch_on_start_config_defaults_invalid_values(monkeypatch, tmp_path):
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps({"fetchOnStart": "true"}), encoding="utf-8")
+    monkeypatch.setattr(scraper_settings, "CONFIG_PATH", config_file)
+
+    assert scraper_settings.get_settings().fetch_on_start is True
+
+
+def test_fetch_on_start_runs_when_enabled(monkeypatch):
+    calls = []
+
+    async def fake_refresh_cache(*args, **kwargs):
+        calls.append(kwargs)
+        return scraper.JobsResponse(
+            jobs=[scraper.BdJob(job_id="new-1", title="New Job")],
+            fetched=1,
+            requested_limit=20,
+            pages_requested=4,
+            total_records_found=1,
+            total_pages=1,
+        )
+
+    monkeypatch.setattr("bd_job_scraper.main.refresh_cache", fake_refresh_cache)
+
+    settings = scraper.Settings(
+        request_delay_seconds=0,
+        request_timeout_seconds=20,
+        refresh_interval_seconds=21600,
+        default_limit=20,
+        default_pages=4,
+        default_rpp=50,
+        fetch_on_start=True,
+    )
+
+    asyncio.run(fetch_on_start(settings))
+
+    assert calls == [
+        {
+            "limit": 20,
+            "start_page": 1,
+            "pages": 4,
+            "rpp": 50,
+        }
+    ]
+
+
+def test_fetch_on_start_skips_when_disabled(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    calls = []
+
+    async def fake_refresh_cache(*args, **kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr("bd_job_scraper.main.refresh_cache", fake_refresh_cache)
+
+    settings = scraper.Settings(
+        request_delay_seconds=0,
+        request_timeout_seconds=20,
+        refresh_interval_seconds=21600,
+        default_limit=20,
+        default_pages=4,
+        default_rpp=50,
+        fetch_on_start=False,
+    )
+
+    asyncio.run(fetch_on_start(settings))
+
+    assert calls == []
+    assert "fetchOnStart disabled" in caplog.text
+
+
+def test_fetch_on_start_failure_does_not_raise(monkeypatch, caplog):
+    caplog.set_level(logging.ERROR)
+
+    async def fake_refresh_cache(*args, **kwargs):
+        raise scraper.BdJobsScraperError("network failed")
+
+    monkeypatch.setattr("bd_job_scraper.main.refresh_cache", fake_refresh_cache)
+
+    settings = scraper.Settings(
+        request_delay_seconds=0,
+        request_timeout_seconds=20,
+        refresh_interval_seconds=21600,
+        default_limit=20,
+        default_pages=4,
+        default_rpp=50,
+        fetch_on_start=True,
+    )
+
+    asyncio.run(fetch_on_start(settings))
+
+    assert "fetchOnStart failed; scraper will retry on /jobs" in caplog.text
 
 
 def test_jobs_returns_cached_db_immediately(monkeypatch, tmp_path):

@@ -12,7 +12,7 @@ COPY pyproject.toml uv.lock* README.md ./
 COPY src ./src
 RUN uv sync --frozen --no-dev || uv sync --no-dev
 
-COPY config.json db.json bd-jobs.json ./
+COPY config.json db.json ./
 
 EXPOSE 8010
 

@@ -23,6 +23,15 @@ class BdJob(BaseModel):
     salary_max: int | None = None
     salary_type: str | None = None
     salary_negotiable: bool | None = None
+    benefits: str | None = None
+    skills: list[str] = Field(default_factory=list)
+    company_address: str | None = None
+    company_website: str | None = None
+    apply_instruction: str | None = None
+    apply_redirect_url: str | None = None
+    is_closed: bool | None = None
+    is_online: bool | None = None
+    is_verified: bool | None = None
     company_logo: str | None = None
     apply_url: str | None = None
     source_url: str | None = None

@@ -1,8 +1,17 @@
-from fastapi import BackgroundTasks, Depends, FastAPI, Query
+import logging
+
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
 
 from .models import JobsResponse
-from .scraper import get_cached_jobs, refresh_cache_if_due
+from .scraper import (
+    BdJobsScraperError,
+    get_cached_jobs,
+    refresh_cache,
+    refresh_cache_if_due,
+)
 from .settings import Settings, get_settings
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="BD Job Scraper",
@@ -29,16 +38,33 @@ async def jobs(
     effective_pages = pages or settings.default_pages
     effective_rpp = rpp or settings.default_rpp
 
-    response = get_cached_jobs(
-        limit=effective_limit,
-        pages=effective_pages,
-    )
-    background_tasks.add_task(
-        refresh_cache_if_due,
-        settings,
-        limit=effective_limit,
-        start_page=page,
-        pages=effective_pages,
-        rpp=effective_rpp,
-    )
+    try:
+        response = get_cached_jobs(
+            limit=effective_limit,
+            pages=effective_pages,
+        )
+        background_tasks.add_task(
+            refresh_cache_if_due,
+            settings,
+            limit=effective_limit,
+            start_page=page,
+            pages=effective_pages,
+            rpp=effective_rpp,
+        )
+    except BdJobsScraperError as error:
+        try:
+            response = await refresh_cache(
+                settings,
+                limit=effective_limit,
+                start_page=page,
+                pages=effective_pages,
+                rpp=effective_rpp,
+            )
+        except Exception as refresh_error:
+            raise HTTPException(
+                status_code=503,
+                detail=str(refresh_error),
+            ) from error
+
+    logger.info("send %s new jobs by api", response.fetched)
     return response

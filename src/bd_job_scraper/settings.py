@@ -21,8 +21,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "request_delay_seconds": 0.25,
     "request_timeout_seconds": 20,
     "refresh_interval_seconds": 21600,
-    "default_limit": 100,
-    "default_pages": 2,
+    "default_limit": 20,
+    "default_pages": 4,
     "default_rpp": 50,
 }
 

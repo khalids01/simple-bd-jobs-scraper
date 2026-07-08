@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -13,10 +14,12 @@ from .settings import Settings
 LIST_API_URL = (
     "https://gateway.bdjobs.com/recruitment-account-test/api/JobSearch/GetJobSearch"
 )
-PUBLIC_JOB_URL = "https://www.bdjobs.com/jobdetails.asp?id={job_id}"
-DEMO_DATA_PATH = Path(__file__).resolve().parents[2] / "bd-jobs.json"
+DETAIL_API_URL = "https://gateway.bdjobs.com/jobapply/api/JobSubsystem/Job-Details"
+PUBLIC_JOB_URL = "https://bdjobs.com/h/details/{job_id}?ln=1"
 DB_PATH = Path(__file__).resolve().parents[2] / "db.json"
+MIN_DESCRIPTION_CHARS = 80
 _refresh_lock = asyncio.Lock()
+logger = logging.getLogger(__name__)
 
 
 class BdJobsScraperError(RuntimeError):
@@ -68,44 +71,95 @@ def integer_or_none(value: Any) -> int | None:
     return parsed if parsed > 0 else None
 
 
+def text_or_none(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def boolean_or_none(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes", "y"}:
+            return True
+        if normalized in {"false", "0", "no", "n"}:
+            return False
+    return None
+
+
+def split_csv(value: Any) -> list[str]:
+    if value is None:
+        return []
+    return [
+        item.strip()
+        for item in str(value).split(",")
+        if item and item.strip()
+    ]
+
+
+def parse_deadline(value: str | None) -> datetime | None:
+    if not value:
+        return None
+
+    normalized = value.strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(normalized)
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except ValueError:
+        pass
+
+    for fmt in ("%b %d, %Y", "%B %d, %Y"):
+        try:
+            return datetime.strptime(value.strip(), fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+
+    return None
+
+
+def deadline_is_valid(value: str | None) -> bool:
+    parsed = parse_deadline(value)
+    if parsed is None:
+        return False
+    return parsed.date() >= utc_now().date()
+
+
 def source_url(job_id: str) -> str:
     return PUBLIC_JOB_URL.format(job_id=job_id)
 
 
-def normalize_list_job(raw: dict[str, Any]) -> BdJob | None:
-    job_id = str(raw.get("Jobid") or raw.get("JobId") or "").strip()
-    title = str(raw.get("jobTitle") or raw.get("JobTitle") or "").strip()
-    if not job_id or not title:
-        return None
+def salary_period(value: str | None) -> str | None:
+    normalized = value.lower() if value else ""
+    if "month" in normalized:
+        return "Monthly"
+    if "year" in normalized:
+        return "Yearly"
+    if "day" in normalized:
+        return "Daily"
+    if "hour" in normalized:
+        return "Hourly"
+    return None
 
-    salary = raw.get("Salary") if isinstance(raw.get("Salary"), dict) else {}
-    apply_url = raw.get("ApplyURL") or raw.get("applyUrl") or source_url(job_id)
 
-    return BdJob(
-        job_id=job_id,
-        title=title,
-        company_name=raw.get("companyName") or raw.get("CompnayName"),
-        posted_at=raw.get("publishDate") or raw.get("PostedOn"),
-        deadline=raw.get("deadline") or raw.get("Deadline"),
-        deadline_at=raw.get("deadlineDB"),
-        vacancies=raw.get("Vacancies") or raw.get("JobVacancies"),
-        job_description=strip_html(raw.get("jobDescription") or raw.get("JobDescription")),
-        education_requirements=strip_html(raw.get("eduRec") or raw.get("EducationRequirements")),
-        experience=strip_html(raw.get("experience")),
-        location=raw.get("location") or raw.get("JobLocation"),
-        job_nature=raw.get("JobType") or raw.get("JobNature"),
-        workplace=raw.get("WorkPlace") or raw.get("JobWorkPlace"),
-        category_id=raw.get("Cat_id"),
-        salary_range=salary.get("SalaryRange") or raw.get("JobSalaryRange"),
-        salary_min=integer_or_none(salary.get("MinSalary") or raw.get("JobSalaryMinSalary")),
-        salary_max=integer_or_none(salary.get("MaxSalary") or raw.get("JobSalaryMaxSalary")),
-        salary_type=salary.get("SalaryType"),
-        salary_negotiable=salary.get("IsNegotiable"),
-        company_logo=raw.get("logoUrl") or raw.get("JobLOgoName"),
-        apply_url=apply_url,
-        source_url=source_url(job_id),
-        raw=raw,
+def salary_range_from_detail(raw: dict[str, Any]) -> str | None:
+    salary_text = text_or_none(raw.get("JobSalaryRangeText")) or text_or_none(
+        raw.get("JobSalaryRange")
     )
+    if salary_text and salary_text not in {"0", "--", "N/A", "NA"}:
+        return salary_text
+
+    min_salary = integer_or_none(raw.get("JobSalaryMinSalary"))
+    max_salary = integer_or_none(raw.get("JobSalaryMaxSalary"))
+    if min_salary and max_salary and min_salary != max_salary:
+        return f"Tk. {min_salary:,} - {max_salary:,}"
+    if min_salary or max_salary:
+        return f"Tk. {(min_salary or max_salary):,}"
+    return None
 
 
 async def fetch_list_page(
@@ -115,7 +169,7 @@ async def fetch_list_page(
 ) -> dict[str, Any]:
     response = await client.get(
         LIST_API_URL,
-        params={"isPro": 1, "rpp": rpp, "pg": page},
+        params={"isPro": 0, "rpp": rpp, "pg": page},
     )
     if response.status_code != 200:
         raise BdJobsScraperError(f"BDJobs list API returned {response.status_code}")
@@ -126,65 +180,160 @@ async def fetch_list_page(
     return data
 
 
-def jobs_from_page(page_data: dict[str, Any]) -> list[BdJob]:
+def list_candidates_from_page(page_data: dict[str, Any]) -> list[dict[str, Any]]:
     raw_jobs = [
         *page_data.get("data", []),
         *page_data.get("premiumData", []),
     ]
-    normalized = [normalize_list_job(job) for job in raw_jobs]
-    return [job for job in normalized if job is not None]
+    candidates: list[dict[str, Any]] = []
+    for raw in raw_jobs:
+        if not isinstance(raw, dict):
+            continue
+        job_id = text_or_none(raw.get("Jobid") or raw.get("JobId"))
+        if not job_id:
+            continue
+        if boolean_or_none(raw.get("isEarlyAccess")) is True:
+            continue
+        if boolean_or_none(raw.get("OnlineJob")) is False:
+            continue
+        candidates.append(raw)
+    return candidates
 
 
-def fetch_demo_jobs(limit: int, pages: int) -> JobsResponse:
-    if not DEMO_DATA_PATH.exists():
-        raise BdJobsScraperError(f"Demo data file not found: {DEMO_DATA_PATH}")
+async def fetch_detail_job(
+    client: httpx.AsyncClient,
+    job_id: str,
+) -> dict[str, Any] | None:
+    response = await client.get(
+        DETAIL_API_URL,
+        params={"jobId": job_id, "ln": 1, "IsCorporate": "false"},
+    )
+    if response.status_code != 200:
+        raise BdJobsScraperError(f"BDJobs detail API returned {response.status_code}")
 
-    with DEMO_DATA_PATH.open(encoding="utf-8") as file:
-        data = json.load(file)
+    data = response.json()
+    if data.get("statuscode") != "0":
+        return None
 
-    raw_jobs = data.get("jobs", []) if isinstance(data, dict) else data
-    if not isinstance(raw_jobs, list):
-        raise BdJobsScraperError("Demo data must be an array or { jobs: [...] }")
+    raw_jobs = data.get("data")
+    if not isinstance(raw_jobs, list) or not raw_jobs:
+        return None
 
-    jobs = [BdJob.model_validate(job) for job in raw_jobs[:limit]]
-    return JobsResponse(
-        jobs=jobs,
-        fetched=len(jobs),
-        requested_limit=limit,
-        pages_requested=pages,
-        total_records_found=len(raw_jobs),
-        total_pages=1,
+    detail = raw_jobs[0]
+    return detail if isinstance(detail, dict) else None
+
+
+def normalize_detail_job(
+    detail: dict[str, Any],
+    list_job: dict[str, Any] | None = None,
+) -> BdJob | None:
+    list_job = list_job or {}
+
+    job_id = text_or_none(detail.get("JobId") or list_job.get("Jobid"))
+    title = text_or_none(detail.get("JobTitle") or list_job.get("jobTitle"))
+    company_name = text_or_none(
+        detail.get("CompnayName")
+        or detail.get("CompanyNameENG")
+        or list_job.get("companyName")
+    )
+    location = text_or_none(detail.get("JobLocation") or list_job.get("location"))
+    workplace = text_or_none(detail.get("JobWorkPlace") or list_job.get("WorkPlace"))
+    deadline_at = text_or_none(detail.get("DeadlineDB") or list_job.get("deadlineDB"))
+    deadline = text_or_none(detail.get("Deadline") or list_job.get("deadline"))
+    job_description = strip_html(detail.get("JobDescription"))
+    is_closed = boolean_or_none(detail.get("Closed"))
+    is_online = boolean_or_none(detail.get("OnlineJob"))
+
+    if (
+        not job_id
+        or not title
+        or not company_name
+        or not location
+        or not workplace
+        or not job_description
+        or len(job_description) < MIN_DESCRIPTION_CHARS
+        or str(detail.get("JobFound")).strip().lower() != "true"
+        or str(detail.get("error")).strip() not in {"", "0"}
+        or is_closed is True
+        or is_online is not True
+        or not deadline_is_valid(deadline_at or deadline)
+    ):
+        return None
+
+    skills = [
+        *split_csv(detail.get("SkillsRequired")),
+        *split_csv(detail.get("SuggestedSkills")),
+    ]
+    salary_range = salary_range_from_detail(detail)
+
+    return BdJob(
+        job_id=job_id,
+        title=title,
+        company_name=company_name,
+        posted_at=detail.get("PostedOn") or list_job.get("publishDate"),
+        deadline=deadline,
+        deadline_at=deadline_at,
+        vacancies=detail.get("JobVacancies") or list_job.get("Vacancies"),
+        job_description=job_description,
+        education_requirements=strip_html(detail.get("EducationRequirements")),
+        experience=strip_html(detail.get("experience")),
+        location=location,
+        job_nature=detail.get("JobNature") or list_job.get("JobType"),
+        workplace=workplace,
+        category_id=detail.get("CategoryID") or list_job.get("Cat_id"),
+        salary_range=salary_range,
+        salary_min=integer_or_none(detail.get("JobSalaryMinSalary")),
+        salary_max=integer_or_none(detail.get("JobSalaryMaxSalary")),
+        salary_type=salary_period(salary_range),
+        salary_negotiable=bool(
+            salary_range and "negotiable" in salary_range.lower()
+        ),
+        benefits=strip_html(detail.get("JobOtherBenifits")),
+        skills=list(dict.fromkeys(skills)),
+        company_address=strip_html(detail.get("CompanyAddress")),
+        company_website=text_or_none(detail.get("CompanyWeb")),
+        apply_instruction=strip_html(
+            detail.get("ApplyInstruction")
+            or detail.get("HardCopy")
+            or detail.get("WalkInInterview")
+        ),
+        apply_redirect_url=text_or_none(detail.get("ApplyRedirectUrl")),
+        is_closed=is_closed,
+        is_online=is_online,
+        is_verified=boolean_or_none(detail.get("Verified")),
+        company_logo=detail.get("JobLOgoName") or list_job.get("logoUrl"),
+        apply_url=source_url(job_id),
+        source_url=source_url(job_id),
+        raw={"list": list_job, "detail": detail},
     )
 
 
-def load_demo_data() -> dict[str, Any]:
-    response = fetch_demo_jobs(limit=500, pages=1)
+def empty_data(source: str = "empty") -> dict[str, Any]:
     return {
         "last_fetch_time": None,
         "next_fetch_time": None,
-        "jobs": [job.model_dump(mode="json") for job in response.jobs],
-        "total_records_found": response.total_records_found,
-        "total_pages": response.total_pages,
-        "source": "demo",
+        "jobs": [],
+        "total_records_found": 0,
+        "total_pages": None,
+        "source": source,
     }
 
 
 def load_db() -> dict[str, Any]:
     if not DB_PATH.exists():
-        return load_demo_data()
+        return empty_data()
 
     try:
         with DB_PATH.open(encoding="utf-8") as file:
             data = json.load(file)
     except (OSError, json.JSONDecodeError):
-        return load_demo_data()
+        return empty_data("invalid")
 
     if (
         not isinstance(data, dict)
         or not isinstance(data.get("jobs"), list)
-        or len(data.get("jobs", [])) == 0
     ):
-        return load_demo_data()
+        return empty_data("invalid")
 
     return data
 
@@ -200,6 +349,9 @@ def write_db(data: dict[str, Any]) -> None:
 def get_cached_jobs(*, limit: int, pages: int) -> JobsResponse:
     data = load_db()
     raw_jobs = data.get("jobs", [])
+    if not raw_jobs:
+        raise BdJobsScraperError("No cached verified BDJobs jobs available")
+
     jobs = [BdJob.model_validate(job) for job in raw_jobs[:limit]]
     return JobsResponse(
         jobs=jobs,
@@ -225,6 +377,7 @@ async def fetch_jobs(
     rpp: int,
 ) -> JobsResponse:
     jobs: list[BdJob] = []
+    seen_job_ids: set[str] = set()
     total_records_found: int | None = None
     total_pages: int | None = None
 
@@ -233,27 +386,47 @@ async def fetch_jobs(
         "Accept": "application/json",
     }
 
-    try:
-        async with httpx.AsyncClient(
-            timeout=settings.request_timeout_seconds,
-            headers=headers,
-        ) as client:
-            for index, page in enumerate(range(start_page, start_page + pages)):
-                if index > 0 and settings.request_delay_seconds > 0:
+    async with httpx.AsyncClient(
+        timeout=settings.request_timeout_seconds,
+        headers=headers,
+    ) as client:
+        for index, page in enumerate(range(start_page, start_page + pages)):
+            if index > 0 and settings.request_delay_seconds > 0:
+                await asyncio.sleep(settings.request_delay_seconds)
+
+            page_data = await fetch_list_page(client, page, rpp)
+            common = page_data.get("common") or {}
+            total_records_found = total_records_found or common.get(
+                "total_records_found"
+            )
+            total_pages = total_pages or common.get("totalpages")
+
+            for candidate in list_candidates_from_page(page_data):
+                job_id = str(candidate.get("Jobid") or candidate.get("JobId") or "")
+                if not job_id or job_id in seen_job_ids:
+                    continue
+                seen_job_ids.add(job_id)
+
+                if settings.request_delay_seconds > 0:
                     await asyncio.sleep(settings.request_delay_seconds)
 
-                page_data = await fetch_list_page(client, page, rpp)
-                common = page_data.get("common") or {}
-                total_records_found = total_records_found or common.get(
-                    "total_records_found"
-                )
-                total_pages = total_pages or common.get("totalpages")
+                detail = await fetch_detail_job(client, job_id)
+                if detail is None:
+                    continue
 
-                jobs.extend(jobs_from_page(page_data))
+                normalized = normalize_detail_job(detail, candidate)
+                if normalized is None:
+                    continue
+
+                jobs.append(normalized)
                 if len(jobs) >= limit:
                     break
-    except (BdJobsScraperError, httpx.HTTPError, ValueError, json.JSONDecodeError):
-        return fetch_demo_jobs(limit, pages)
+
+            if len(jobs) >= limit:
+                break
+
+    if not jobs:
+        raise BdJobsScraperError("BDJobs returned no verified public jobs")
 
     return JobsResponse(
         jobs=jobs[:limit],
@@ -265,22 +438,15 @@ async def fetch_jobs(
     )
 
 
-async def refresh_cache_if_due(
+async def refresh_cache(
     settings: Settings,
     *,
     limit: int,
     start_page: int,
     pages: int,
     rpp: int,
-) -> None:
-    if _refresh_lock.locked():
-        return
-
+) -> JobsResponse:
     async with _refresh_lock:
-        current_data = load_db()
-        if not is_refresh_due(current_data):
-            return
-
         response = await fetch_jobs(
             settings,
             limit=limit,
@@ -299,3 +465,29 @@ async def refresh_cache_if_due(
                 "source": "refreshed",
             }
         )
+        logger.info("fetched %s new jobs", response.fetched)
+        return response
+
+
+async def refresh_cache_if_due(
+    settings: Settings,
+    *,
+    limit: int,
+    start_page: int,
+    pages: int,
+    rpp: int,
+) -> None:
+    if _refresh_lock.locked():
+        return
+
+    current_data = load_db()
+    if not is_refresh_due(current_data):
+        return
+
+    await refresh_cache(
+        settings,
+        limit=limit,
+        start_page=start_page,
+        pages=pages,
+        rpp=rpp,
+    )

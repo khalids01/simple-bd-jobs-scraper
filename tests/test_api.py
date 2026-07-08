@@ -1,6 +1,9 @@
+import asyncio
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from fastapi.testclient import TestClient
 
 from bd_job_scraper import scraper
@@ -18,7 +21,6 @@ def test_health_returns_ok():
 
 def test_jobs_returns_cached_db_immediately(monkeypatch, tmp_path):
     db_file = tmp_path / "db.json"
-    demo_file = tmp_path / "bd-jobs.json"
     db_file.write_text(
         json.dumps(
             {
@@ -38,9 +40,7 @@ def test_jobs_returns_cached_db_immediately(monkeypatch, tmp_path):
         ),
         encoding="utf-8",
     )
-    demo_file.write_text(json.dumps({"jobs": []}), encoding="utf-8")
     monkeypatch.setattr(scraper, "DB_PATH", db_file)
-    monkeypatch.setattr(scraper, "DEMO_DATA_PATH", demo_file)
 
     client = TestClient(app)
     response = client.get("/jobs?limit=10")
@@ -51,9 +51,9 @@ def test_jobs_returns_cached_db_immediately(monkeypatch, tmp_path):
     assert body["jobs"][0]["job_id"] == "cached-1"
 
 
-def test_jobs_refreshes_due_cache_after_response(monkeypatch, tmp_path):
+def test_jobs_refreshes_due_cache_after_response(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
     db_file = tmp_path / "db.json"
-    demo_file = tmp_path / "bd-jobs.json"
     yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     db_file.write_text(
         json.dumps(
@@ -68,9 +68,7 @@ def test_jobs_refreshes_due_cache_after_response(monkeypatch, tmp_path):
         ),
         encoding="utf-8",
     )
-    demo_file.write_text(json.dumps({"jobs": []}), encoding="utf-8")
     monkeypatch.setattr(scraper, "DB_PATH", db_file)
-    monkeypatch.setattr(scraper, "DEMO_DATA_PATH", demo_file)
 
     async def fake_fetch_jobs(*args, **kwargs):
         return scraper.JobsResponse(
@@ -95,25 +93,146 @@ def test_jobs_refreshes_due_cache_after_response(monkeypatch, tmp_path):
     assert stored["jobs"][0]["job_id"] == "new-1"
     assert stored["last_fetch_time"]
     assert stored["next_fetch_time"]
+    assert "send 1 new jobs by api" in caplog.text
+    assert "fetched 1 new jobs" in caplog.text
 
 
-def test_empty_db_uses_demo_json_immediately(monkeypatch, tmp_path):
+def future_deadline(days: int = 30) -> str:
+    return (datetime.now(timezone.utc) + timedelta(days=days)).date().isoformat()
+
+
+def detail_fixture(**overrides):
+    description = (
+        "Lead project planning, coordinate stakeholders, manage delivery risks, "
+        "prepare reports, and keep execution aligned with business goals."
+    )
+    base = {
+        "JobId": "1506788",
+        "JobFound": "True",
+        "error": "0",
+        "Closed": 0,
+        "OnlineJob": True,
+        "Verified": True,
+        "JobTitle": "Project Manager",
+        "CompnayName": "DhakaTech",
+        "PostedOn": "Jul 8, 2026",
+        "Deadline": "Aug 7, 2026",
+        "DeadlineDB": future_deadline(),
+        "JobLocation": "Dhaka",
+        "JobWorkPlace": "Work at office",
+        "JobNature": "Full Time",
+        "JobDescription": f"<p>{description}</p>",
+        "EducationRequirements": "<p>Bachelor degree</p>",
+        "experience": "<ul><li>At least 5 years</li></ul>",
+        "JobOtherBenifits": "<ul><li>Festival Bonus: 2</li></ul>",
+        "SkillsRequired": "Leadership, Planning",
+        "SuggestedSkills": "Reporting",
+        "JobSalaryRange": "Negotiable",
+        "JobSalaryRangeText": "Negotiable",
+        "JobSalaryMinSalary": "0",
+        "JobSalaryMaxSalary": "0",
+        "JobLOgoName": "https://example.com/logo.png",
+    }
+    return {**base, **overrides}
+
+
+def test_normalize_detail_job_keeps_only_verified_public_jobs():
+    job = scraper.normalize_detail_job(
+        detail_fixture(),
+        {"Jobid": "1506788", "isEarlyAccess": False},
+    )
+
+    assert job is not None
+    assert job.job_id == "1506788"
+    assert job.location == "Dhaka"
+    assert job.workplace == "Work at office"
+    assert job.salary_range == "Negotiable"
+    assert job.salary_min is None
+    assert job.salary_max is None
+    assert job.skills == ["Leadership", "Planning", "Reporting"]
+    assert job.apply_url == "https://bdjobs.com/h/details/1506788?ln=1"
+    assert "jobdetails.asp" not in job.source_url
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"Closed": 1},
+        {"OnlineJob": False},
+        {"JobLocation": ""},
+        {"JobWorkPlace": ""},
+        {"JobDescription": "<p>Too short</p>"},
+        {"DeadlineDB": "2020-01-01"},
+    ],
+)
+def test_normalize_detail_job_skips_bad_jobs(overrides):
+    assert scraper.normalize_detail_job(detail_fixture(**overrides)) is None
+
+
+def test_list_candidates_skip_early_access_and_offline_jobs():
+    candidates = scraper.list_candidates_from_page(
+        {
+            "data": [
+                {"Jobid": "early", "isEarlyAccess": True, "OnlineJob": True},
+                {"Jobid": "offline", "isEarlyAccess": False, "OnlineJob": False},
+                {"Jobid": "public", "isEarlyAccess": False, "OnlineJob": True},
+            ]
+        }
+    )
+
+    assert [candidate["Jobid"] for candidate in candidates] == ["public"]
+
+
+def test_fetch_jobs_verifies_detail_before_returning(monkeypatch):
+    async def fake_fetch_list_page(client, page, rpp):
+        return {
+            "common": {"total_records_found": 2, "totalpages": 1},
+            "data": [
+                {"Jobid": "early", "isEarlyAccess": True, "OnlineJob": True},
+                {"Jobid": "good", "isEarlyAccess": False, "OnlineJob": True},
+            ],
+        }
+
+    async def fake_fetch_detail_job(client, job_id):
+        if job_id == "good":
+            return detail_fixture(JobId="good")
+        return None
+
+    monkeypatch.setattr(scraper, "fetch_list_page", fake_fetch_list_page)
+    monkeypatch.setattr(scraper, "fetch_detail_job", fake_fetch_detail_job)
+
+    settings = scraper.Settings(
+        request_delay_seconds=0,
+        request_timeout_seconds=20,
+        refresh_interval_seconds=21600,
+        default_limit=20,
+        default_pages=4,
+        default_rpp=50,
+    )
+
+    response = asyncio.run(
+        scraper.fetch_jobs(settings, limit=1, start_page=1, pages=1, rpp=50)
+    )
+
+    assert response.fetched == 1
+    assert response.jobs[0].job_id == "good"
+
+
+def test_empty_db_fetch_failure_does_not_return_demo_json(monkeypatch, tmp_path):
     db_file = tmp_path / "db.json"
-    demo_file = tmp_path / "bd-jobs.json"
     db_file.write_text(
         json.dumps({"jobs": [], "total_records_found": 0}),
         encoding="utf-8",
     )
-    demo_file.write_text(
-        json.dumps({"jobs": [{"job_id": "demo-1", "title": "Demo Job"}]}),
-        encoding="utf-8",
-    )
     monkeypatch.setattr(scraper, "DB_PATH", db_file)
-    monkeypatch.setattr(scraper, "DEMO_DATA_PATH", demo_file)
+
+    async def fake_fetch_jobs(*args, **kwargs):
+        raise scraper.BdJobsScraperError("network failed")
+
+    monkeypatch.setattr(scraper, "fetch_jobs", fake_fetch_jobs)
 
     client = TestClient(app)
     response = client.get("/jobs?limit=10")
 
-    assert response.status_code == 200
-    body = response.json()
-    assert body["jobs"][0]["job_id"] == "demo-1"
+    assert response.status_code == 503
+    assert "network failed" in response.json()["detail"]

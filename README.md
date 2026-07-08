@@ -4,7 +4,7 @@ FastAPI service that exposes recent Bangladesh job listings from BDJobs as JSON 
 
 The endpoint shape is based on the public BDJobs API flow documented by [`Aryan3212/bdjobs-scraper`](https://github.com/Aryan3212/bdjobs-scraper). That repository has no license file at the time this service was created, so this app does not vendor or copy its source.
 
-The service keeps a tiny file-backed cache in `db.json`. Every `/jobs` request returns the currently cached data immediately. After sending the response, it checks `next_fetch_time`; if a refresh is due, it fetches fresh BDJobs data in the background and replaces the cached jobs in `db.json`. If the cache is empty or broken, it serves `bd-jobs.json` as demo data.
+The service keeps a tiny file-backed cache in `db.json`. Every `/jobs` request returns the currently cached verified data immediately. After sending the response, it checks `next_fetch_time`; if a refresh is due, it fetches fresh BDJobs data in the background and replaces the cached jobs in `db.json`. If the cache is empty, it fetches verified jobs synchronously; if BDJobs cannot provide verified jobs, the endpoint returns an error instead of serving demo or stale fallback data.
 
 ## Endpoints
 
@@ -23,8 +23,8 @@ There are no environment variables for the scraper. Edit `config.json`:
   "request_delay_seconds": 0.25,
   "request_timeout_seconds": 20,
   "refresh_interval_seconds": 21600,
-  "default_limit": 100,
-  "default_pages": 2,
+  "default_limit": 20,
+  "default_pages": 4,
   "default_rpp": 50
 }
 ```
@@ -93,7 +93,8 @@ Point the Nest backend at this local service:
 BRAND=REEL_RECRUITS
 BDJOBS_SYNC_ENABLED=true
 BDJOBS_SCRAPER_BASE_URL=http://localhost:8010
-BDJOBS_SYNC_FETCH_LIMIT=100
+BDJOBS_SYNC_FETCH_LIMIT=20
+BDJOBS_SYNC_SCAN_PAGES=4
 BDJOBS_SYNC_MAX_JOBS=500
 ```
 

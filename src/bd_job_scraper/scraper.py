@@ -1,12 +1,14 @@
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
+import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import httpx
 from bs4 import BeautifulSoup
+from pydantic import ValidationError
 
 from .models import BdJob, JobsResponse
 from .settings import Settings
@@ -16,7 +18,11 @@ LIST_API_URL = (
 )
 DETAIL_API_URL = "https://gateway.bdjobs.com/jobapply/api/JobSubsystem/Job-Details"
 PUBLIC_JOB_URL = "https://bdjobs.com/h/details/{job_id}?ln=1"
-DB_PATH = Path(__file__).resolve().parents[2] / "db.json"
+DB_PATH = Path(
+    os.environ.get("BDJOBS_CACHE_PATH")
+    or Path(__file__).resolve().parents[2] / "db.json"
+)
+BANGLADESH_TIME = timezone(timedelta(hours=6))
 MIN_DESCRIPTION_CHARS = 80
 _refresh_lock = asyncio.Lock()
 logger = logging.getLogger(__name__)
@@ -126,7 +132,7 @@ def deadline_is_valid(value: str | None) -> bool:
     parsed = parse_deadline(value)
     if parsed is None:
         return False
-    return parsed.date() >= utc_now().date()
+    return parsed.date() >= utc_now().astimezone(BANGLADESH_TIME).date()
 
 
 def source_url(job_id: str) -> str:
@@ -339,6 +345,7 @@ def load_db() -> dict[str, Any]:
 
 
 def write_db(data: dict[str, Any]) -> None:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = DB_PATH.with_suffix(".tmp")
     with tmp_path.open("w", encoding="utf-8") as file:
         json.dump(data, file, ensure_ascii=False, indent=2)
@@ -349,10 +356,23 @@ def write_db(data: dict[str, Any]) -> None:
 def get_cached_jobs(*, limit: int, pages: int) -> JobsResponse:
     data = load_db()
     raw_jobs = data.get("jobs", [])
-    if not raw_jobs:
-        raise BdJobsScraperError("No cached verified BDJobs jobs available")
-
-    jobs = [BdJob.model_validate(job) for job in raw_jobs[:limit]]
+    jobs: list[BdJob] = []
+    for cached in raw_jobs:
+        try:
+            job = BdJob.model_validate(cached)
+        except ValidationError:
+            continue
+        if (
+            job.is_verified is True
+            and job.is_online is True
+            and job.is_closed is not True
+            and deadline_is_valid(job.deadline_at or job.deadline)
+        ):
+            jobs.append(job)
+            if len(jobs) == limit:
+                break
+    if not jobs:
+        raise BdJobsScraperError("No active verified BDJobs jobs in cache")
     return JobsResponse(
         jobs=jobs,
         fetched=len(jobs),
@@ -484,10 +504,7 @@ async def refresh_cache_if_due(
     if not is_refresh_due(current_data):
         return
 
-    await refresh_cache(
-        settings,
-        limit=limit,
-        start_page=start_page,
-        pages=pages,
-        rpp=rpp,
-    )
+    try:
+        await refresh_cache(settings, limit=limit, start_page=start_page, pages=pages, rpp=rpp)
+    except (BdJobsScraperError, httpx.HTTPError) as error:
+        logger.warning("BDJobs cache refresh failed: %s", error)

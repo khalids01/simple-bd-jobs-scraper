@@ -133,10 +133,16 @@ def test_jobs_returns_cached_db_immediately(monkeypatch, tmp_path):
                 "last_fetch_time": "2026-07-05T10:00:00Z",
                 "next_fetch_time": "2999-01-01T00:00:00Z",
                 "jobs": [
+                    {"job_id": "expired", "title": "Expired", "deadline_at": "2000-01-01", "is_verified": True, "is_online": True},
+                    {"job_id": "unverified", "title": "Unverified", "deadline_at": "2999-01-01", "is_online": True},
+                    {"job_id": "malformed"},
                     {
                         "job_id": "cached-1",
                         "title": "Cached Job",
                         "company_name": "Cached Company",
+                        "deadline_at": "2999-01-01",
+                        "is_verified": True,
+                        "is_online": True,
                     }
                 ],
                 "total_records_found": 1,
@@ -149,7 +155,7 @@ def test_jobs_returns_cached_db_immediately(monkeypatch, tmp_path):
     monkeypatch.setattr(scraper, "DB_PATH", db_file)
 
     client = TestClient(app)
-    response = client.get("/jobs?limit=10")
+    response = client.get("/jobs?limit=1")
 
     assert response.status_code == 200
     body = response.json()
@@ -166,7 +172,7 @@ def test_jobs_refreshes_due_cache_after_response(monkeypatch, tmp_path, caplog):
             {
                 "last_fetch_time": yesterday,
                 "next_fetch_time": yesterday,
-                "jobs": [{"job_id": "old-1", "title": "Old Job"}],
+                "jobs": [{"job_id": "old-1", "title": "Old Job", "deadline_at": "2999-01-01", "is_verified": True, "is_online": True}],
                 "total_records_found": 1,
                 "total_pages": 1,
                 "source": "old",
@@ -324,10 +330,10 @@ def test_fetch_jobs_verifies_detail_before_returning(monkeypatch):
     assert response.jobs[0].job_id == "good"
 
 
-def test_empty_db_fetch_failure_does_not_return_demo_json(monkeypatch, tmp_path):
+def test_expired_cache_fetch_failure_does_not_return_demo_json(monkeypatch, tmp_path):
     db_file = tmp_path / "db.json"
     db_file.write_text(
-        json.dumps({"jobs": [], "total_records_found": 0}),
+        json.dumps({"jobs": [{"job_id": "expired", "title": "Expired", "deadline_at": "2000-01-01", "is_verified": True, "is_online": True}], "total_records_found": 1}),
         encoding="utf-8",
     )
     monkeypatch.setattr(scraper, "DB_PATH", db_file)

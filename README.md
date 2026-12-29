@@ -16,7 +16,8 @@ GET http://localhost:8010/docs
 
 ## Config
 
-There are no environment variables for the scraper. Edit `config.json`:
+Set `BDJOBS_CACHE_PATH` to a writable JSON file to override the local `db.json`
+cache. Containers use `/data/db.json`. Edit `config.json` for fetch settings:
 
 ```json
 {
@@ -72,7 +73,8 @@ uv run python -m uvicorn bd_job_scraper.main:app --host 127.0.0.1 --port 8010
 
 ```bash
 podman build -t bd-job-scraper .
-podman run -d --name bd-job-scraper -p 127.0.0.1:8010:8010 bd-job-scraper
+podman run -d --name bd-job-scraper --restart unless-stopped \
+  -p 127.0.0.1:8010:8010 -v bd-job-scraper-cache:/data bd-job-scraper
 ```
 
 Replace, rebuild, and run detached:
@@ -95,14 +97,31 @@ Point the Nest backend at this local service:
 ```bash
 BRAND=REEL_RECRUITS
 BDJOBS_SYNC_ENABLED=true
-BDJOBS_SCRAPER_BASE_URL=http://localhost:8010
+BDJOBS_SYNC_ON_START=true
+BDJOBS_SCRAPER_BASE_URL=http://127.0.0.1:8010
 BDJOBS_SYNC_FETCH_LIMIT=20
 BDJOBS_SYNC_SCAN_PAGES=4
 BDJOBS_SYNC_MAX_JOBS=500
 ```
 
-The backend imports from:
+Use the loopback URL when the backend process runs directly on the same host.
+For a containerized backend, attach both containers to the same private user-defined network and set
+`BDJOBS_SCRAPER_BASE_URL=http://bd-job-scraper:8010`. Keep port 8010 off the public network.
+Leave other brands' BDJobs configuration disabled.
+
+Before enabling the import, verify the feed from the VPS:
 
 ```text
-http://localhost:8010/jobs
+curl -fsS http://127.0.0.1:8010/health
+curl -fsS 'http://127.0.0.1:8010/jobs?limit=20&pages=4' | jq '{fetched, reachable: (.jobs | length > 0)}'
 ```
+
+If `/jobs` returns 503 and the scraper log shows an upstream HTTP 403, BDJobs
+is declining requests. Keep the import disabled until an authorized feed is available.
+`/health` only indicates that the service is running. A fresh container starts with an empty
+cache, and the service excludes expired, closed, and unverified cached jobs.
+
+Restart the Reel Recruits backend after enabling the variables. Expect a `BDJobs import
+finished for REEL_RECRUITS (BD)` log with `failed=0` and a positive fetched count.
+Check the public `/jobs` page using the External source filter and verify a listing opens the original BDJobs posting.
+The backend runs the import every eight hours after startup.

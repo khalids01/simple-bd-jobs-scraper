@@ -4,7 +4,8 @@ COPY --from=ghcr.io/astral-sh/uv:0.10.10 /uv /uvx /bin/
 
 ENV PYTHONUNBUFFERED=1 \
     UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy
+    UV_LINK_MODE=copy \
+    BDJOBS_CACHE_PATH=/data/db.json
 
 WORKDIR /app
 
@@ -12,7 +13,7 @@ COPY pyproject.toml uv.lock* README.md ./
 COPY src ./src
 RUN uv sync --frozen --no-dev || uv sync --no-dev
 
-COPY config.json db.json ./
+COPY config.json ./
 
 EXPOSE 8010
 
